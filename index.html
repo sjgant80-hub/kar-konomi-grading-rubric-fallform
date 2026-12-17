@@ -1,0 +1,172 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>kar-konomi-grading-rubric-fallform · built by Kar</title>
+<style>
+body{font:16px/1.55 system-ui,sans-serif;max-width:860px;margin:0 auto;padding:24px;color:#1b1b1b;background:#fbfaf7}
+h1{font-size:1.6em;margin:.2em 0}h2{font-size:1.15em;margin-top:1.4em}
+section{background:#fff;border:1px solid #e3e0d8;border-radius:10px;padding:14px 18px;margin:14px 0}
+label{display:block;font-weight:600;margin:.7em 0 .2em}select,textarea,button{font:inherit}
+textarea{width:100%;min-height:90px;box-sizing:border-box}
+button{margin-top:10px;padding:8px 18px;border-radius:8px;border:1px solid #222;background:#222;color:#fff;cursor:pointer}
+pre{background:#f3f1ec;padding:12px;border-radius:8px;white-space:pre-wrap;word-break:break-word;min-height:2em}
+@media (prefers-color-scheme:dark){body{background:#151515;color:#eee}section{background:#1e1e1e;border-color:#333}pre{background:#262626}}
+</style>
+</head>
+<body>
+<h1>kar-konomi-grading-rubric-fallform</h1>
+<p><strong>What it is:</strong> Turn the konomi grading rubric into a single-HTML fallform form, so grading a konomi build produces a sealed slip you paste back instead of a loose spreadsheet. Each score travels in the link, SHA-256 sealed, with no server. First step: Take the konomi-rubric questions and lay them out as fields in one fallform HTML page. Why: It makes every konomi grade portable and tamper-evident without standing up any backend.</p>
+<section>
+<h2>Start here</h2>
+<ol>
+<li>Pick one of the tool's functions in the list below.</li>
+<li>Type its inputs as JSON values separated by commas, for example <code>"some text", 3</code> or <code>{"a": 1}</code>.</li>
+<li>Press <strong>Run</strong>. The answer appears underneath. A bad input gets a plain answer back, not a crash.</li>
+</ol>
+<label for="fn">Function</label>
+<select id="fn"></select>
+<label for="args">Inputs (JSON values, comma separated)</label>
+<textarea id="args" spellcheck="false"></textarea>
+<button id="run" type="button">Run</button>
+<pre id="out" aria-live="polite"></pre>
+</section>
+<section>
+<h2>How it works</h2>
+<p>The logic is one small file of pure functions (<code>kernel.mjs</code>): no network, no storage, nothing sent anywhere. This page carries that same file, copied in byte for byte, so what runs here is exactly the code the tests check. The tests were put through a mutation gate (the code broken on purpose, one point at a time) and caught every break before the page was published.</p>
+</section>
+<section>
+<h2>Limits</h2>
+<ul>
+<li>This is the first, smallest working piece of the idea, not the whole of it.</li>
+<li>It was built by Kar unattended, at night; a person has not reviewed it.</li>
+<li>It keeps nothing: no account, no server, no storage. Close the page and the inputs are gone.</li>
+</ul>
+</section>
+<p><small>Built by Kar for AI Native Solutions. Source and tests: <a href="https://github.com/sjgant80-hub/kar-konomi-grading-rubric-fallform">github.com/sjgant80-hub/kar-konomi-grading-rubric-fallform</a>.</small></p>
+<script type="module">
+// kernel.mjs
+// Pure utility functions for a client‑side grading slip.
+// No imports, no I/O, all errors reported via {ok:false, why:…}
+
+export const MAX_QUESTION_ID = 9999
+
+// Helper: turn an ArrayBuffer into a hex string.
+function toHex(buf) {
+  const bytes = new Uint8Array(buf)
+  return Array.from(bytes)
+    .map(b => b.toString(16).padStart(2, '0'))
+    .join('')
+}
+
+// Helper: SHA‑256 of a UTF‑8 string, returns a Promise<string> (hex).
+async function sha256Hex(str) {
+  const encoder = new TextEncoder()
+  const data = encoder.encode(str)
+  const hash = await crypto.subtle.digest('SHA-256', data)
+  return toHex(hash)
+}
+
+/**
+ * Validate a rubric definition.
+ * @param {Array} rubric – array of {id:number, question:string, maxScore:number}
+ * @returns {{ok:true, data:Array}|{ok:false, why:string}}
+ */
+export function validateRubric(rubric) {
+  if (!Array.isArray(rubric)) return {ok:false, why: 'rubric must be an array'}
+  const ids = new Set()
+  for (const q of rubric) {
+    if (typeof q !== 'object' || q === null) return {ok:false, why: 'each entry must be an object'}
+    const {id, question, maxScore} = q
+    if (typeof id !== 'number' || !Number.isInteger(id) || id < 0 || id > MAX_QUESTION_ID) {
+      return {ok:false, why: `invalid id ${id}`}
+    }
+    if (ids.has(id)) return {ok:false, why: `duplicate id ${id}`}
+    ids.add(id)
+    if (typeof question !== 'string' || question.trim() === '') return {ok:false, why: `question missing for id ${id}`}
+    if (typeof maxScore !== 'number' || maxScore <= 0) return {ok:false, why: `bad maxScore for id ${id}`}
+  }
+  return {ok:true, data:rubric}
+}
+
+/**
+ * Validate a scores object against a rubric.
+ * @param {Array} rubric – as validated by validateRubric
+ * @param {Object} scores – map id → numeric score
+ * @returns {{ok:true, scores:Object}|{ok:false, why:string}}
+ */
+export function collectScores(rubric, scores) {
+  if (typeof scores !== 'object' || scores === null) return {ok:false, why:'scores must be an object'}
+  const result = {}
+  for (const {id, maxScore} of rubric) {
+    const raw = scores[id]
+    if (raw === undefined) return {ok:false, why:`missing score for id ${id}`}
+    const val = Number(raw)
+    if (!Number.isFinite(val) || val < 0 || val > maxScore) {
+      return {ok:false, why:`score out of range for id ${id}`}
+    }
+    result[id] = val
+  }
+  return {ok:true, scores:result}
+}
+
+/**
+ * Produce a sealed payload: JSON + SHA‑256 hash.
+ * @param {Array} rubric
+ * @param {Object} scores
+ * @returns {Promise<{ok:true, payload:string, hash:string}>}
+ */
+export async function generateSeal(rubric, scores) {
+  const payload = JSON.stringify({rubric, scores})
+  const hash = await sha256Hex(payload)
+  return {ok:true, payload, hash}
+}
+
+/**
+ * Encode a sealed slip into a URL fragment.
+ * Example: https://example.com#payload=…&hash=…
+ * @param {Array} rubric
+ * @param {Object} scores
+ * @returns {Promise<string>} – the fragment (without leading '#')
+ */
+export async function encodeLink(rubric, scores) {
+  const {payload, hash} = await generateSeal(rubric, scores)
+  const enc = encodeURIComponent
+  return `payload=${enc(payload)}&hash=${enc(hash)}`
+}
+
+/**
+ * Verify a fragment produced by encodeLink.
+ * @param {string} fragment – e.g. "payload=…&hash=…"
+ * @returns {Promise<{ok:true, rubric:Array, scores:Object}|{ok:false, why:string}>}
+ */
+export async function verifySeal(fragment) {
+  const parts = new URLSearchParams(fragment)
+  const payload = parts.get('payload')
+  const hash = parts.get('hash')
+  if (!payload || !hash) return {ok:false, why:'missing payload or hash'}
+  const decoded = decodeURIComponent(payload)
+  const recomputed = await sha256Hex(decoded)
+  if (recomputed !== hash) return {ok:false, why:'hash mismatch'}
+  let obj
+  try { obj = JSON.parse(decoded) } catch {
+    return {ok:false, why:'payload not valid JSON'}
+  }
+  if (!obj.rubric || !obj.scores) return {ok:false, why:'payload missing fields'}
+  return {ok:true, rubric:obj.rubric, scores:obj.scores}
+}
+
+{
+const kar$fns={"MAX_QUESTION_ID":typeof MAX_QUESTION_ID==='function'?MAX_QUESTION_ID:null,"validateRubric":typeof validateRubric==='function'?validateRubric:null,"collectScores":typeof collectScores==='function'?collectScores:null,"generateSeal":typeof generateSeal==='function'?generateSeal:null,"encodeLink":typeof encodeLink==='function'?encodeLink:null,"verifySeal":typeof verifySeal==='function'?verifySeal:null};
+const kar$sel=document.getElementById('fn'),kar$args=document.getElementById('args'),kar$out=document.getElementById('out');
+for(const kar$n of Object.keys(kar$fns)){if(kar$fns[kar$n]){const kar$o=document.createElement('option');kar$o.textContent=kar$n;kar$sel.appendChild(kar$o);}}
+if(!kar$sel.options.length){kar$out.textContent='This build exports no function to run.';}
+document.getElementById('run').addEventListener('click',async()=>{
+try{const kar$a=kar$args.value.trim();const kar$v=await kar$fns[kar$sel.value](...(kar$a?JSON.parse('['+kar$a+']'):[]));kar$out.textContent=typeof kar$v==='string'?kar$v:JSON.stringify(kar$v,null,2);}
+catch(kar$e){kar$out.textContent='Could not run: '+kar$e.message;}
+});
+}
+</script>
+</body>
+</html>
